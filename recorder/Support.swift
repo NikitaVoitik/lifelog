@@ -93,9 +93,10 @@ enum CLI {
             ensureDir(logURL.deletingLastPathComponent())
             if !FileManager.default.fileExists(atPath: logURL.path) { FileManager.default.createFile(atPath: logURL.path, contents: nil) }
             logHandle = try? FileHandle(forWritingTo: logURL)
-            logHandle?.seekToEndOfFile()
+            _ = try? logHandle?.seekToEnd()
             let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"
-            logHandle?.write("=== \(f.string(from: Date())) lifelog \(args.joined(separator: " "))\n".data(using: .utf8)!)
+            // the throwing APIs: the old write(_:) / seekToEndOfFile() raise an Objective-C exception on a full disk
+            try? logHandle?.write(contentsOf: "=== \(f.string(from: Date())) lifelog \(args.joined(separator: " "))\n".data(using: .utf8)!)
         }
 
         let lock = NSLock()
@@ -104,7 +105,7 @@ enum CLI {
         pipe.fileHandleForReading.readabilityHandler = { h in
             let chunk = h.availableData
             guard !chunk.isEmpty else { return }
-            logHandle?.write(chunk)
+            try? logHandle?.write(contentsOf: chunk)
             lock.lock()
             output.append(chunk)
             if output.count > 64_000 { output = output.suffix(32_000) }
@@ -119,7 +120,7 @@ enum CLI {
         p.terminationHandler = { proc in
             pipe.fileHandleForReading.readabilityHandler = nil
             let rest = pipe.fileHandleForReading.readDataToEndOfFile()
-            logHandle?.write(rest)
+            try? logHandle?.write(contentsOf: rest)
             try? logHandle?.close()
             lock.lock()
             output.append(rest)
