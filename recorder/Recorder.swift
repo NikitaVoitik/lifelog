@@ -26,10 +26,13 @@ import VideoToolbox
 
 // MARK: - Utilities
 
+/// Never throws: FileHandle.write(_:) raises an Objective-C exception when the write fails (e.g. the disk is full).
+/// On Dec 3 that happened inside DB.run, skipped its `defer { lock.unlock() }`, and left the DB lock held forever:
+/// the main thread blocked on it, recording stopped, and unread system events grew the app to 2.5 GB.
 func log(_ msg: String) {
     let f = DateFormatter()
     f.dateFormat = "yyyy-MM-dd HH:mm:ss"
-    FileHandle.standardError.write("[\(f.string(from: Date()))] \(msg)\n".data(using: .utf8)!)
+    fputs("[\(f.string(from: Date()))] \(msg)\n", stderr)
 }
 
 let rootDir: URL = {
@@ -135,12 +138,15 @@ final class DB {
     }
 
     func exec(_ sql: String) {
-        lock.lock(); defer { lock.unlock() }
-        var err: UnsafeMutablePointer<CChar>?
-        if sqlite3_exec(db, sql, nil, nil, &err) != SQLITE_OK {
-            log("sqlite exec error: \(err.map { String(cString: $0) } ?? "?")")
-            sqlite3_free(err)
+        var failure: String?
+        lock.withLock {
+            var err: UnsafeMutablePointer<CChar>?
+            if sqlite3_exec(db, sql, nil, nil, &err) != SQLITE_OK {
+                failure = "sqlite exec error: \(err.map { String(cString: $0) } ?? "?")"
+                sqlite3_free(err)
+            }
         }
+        if let failure { log(failure) }  // never log while holding the lock
     }
 
     private func bind(_ stmt: OpaquePointer?, _ args: [Any?]) {
@@ -162,20 +168,24 @@ final class DB {
 
     @discardableResult
     func run(_ sql: String, _ args: [Any?] = []) -> Int64 {
-        lock.lock(); defer { lock.unlock() }
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            log("sqlite prepare error: \(String(cString: sqlite3_errmsg(db))) — \(sql)")
-            return -1
+        var failure: String?
+        let id: Int64 = lock.withLock {
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                failure = "sqlite prepare error: \(String(cString: sqlite3_errmsg(db))) — \(sql)"
+                return -1
+            }
+            defer { sqlite3_finalize(stmt) }
+            bind(stmt, args)
+            let rc = sqlite3_step(stmt)
+            if rc != SQLITE_DONE && rc != SQLITE_ROW {
+                failure = "sqlite step error: \(String(cString: sqlite3_errmsg(db)))"
+                return -1
+            }
+            return sqlite3_last_insert_rowid(db)
         }
-        defer { sqlite3_finalize(stmt) }
-        bind(stmt, args)
-        let rc = sqlite3_step(stmt)
-        if rc != SQLITE_DONE && rc != SQLITE_ROW {
-            log("sqlite step error: \(String(cString: sqlite3_errmsg(db)))")
-            return -1
-        }
-        return sqlite3_last_insert_rowid(db)
+        if let failure { log(failure) }  // never log while holding the lock
+        return id
     }
 
     /// Rows as arrays of Int64 / Double / String / nil. Quietly returns [] if a table doesn't exist yet
