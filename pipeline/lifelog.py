@@ -6,6 +6,7 @@
     lifelog transcribe                 run whisper on new audio chunks that contain sound
     lifelog analyze [--day D] [--force]  ask Claude to reconstruct the timeline, hour by hour
     lifelog summarize [--day D]        daily narrative
+    lifelog usage [--days N]           tokens and cost of the Claude calls above, by kind
     lifelog report [--day D] [--open]  build ~/Lifelog/reports/D.html
     lifelog search "words"             full-text search over everything you saw and heard
     lifelog dump --from HH:MM --to HH:MM [--day D]   print the raw log Claude sees (debugging)
@@ -59,6 +60,7 @@ DEFAULTS = {
     "agentLogDelta": True,              # read Delta threads via the `delta` CLI
     "agentLogBackfillDays": 2,          # how far back the first scan of a source goes
     "absenceMinMinutes": 45,            # no-interaction stretches this long get a second look from Claude (sleep? nap? out?)
+    "summaryEveryHours": 3,             # today's summary is rewritten at most this often (and once more after the day ends)
     "claudeConfigDir": "",     # which Claude Code login runs the analysis: "" = whatever the environment says,
                                # "default" = the root login (~/.claude.json), or a config dir like "~/.claude-work"
     "aboutMe": "",  # optional: who you are / what your projects are called — helps Claude label things
@@ -1130,7 +1132,47 @@ def segment_schema() -> dict:
     }
 
 
-def ask_claude(prompt: str, system: str, model: str, schema: dict | None = None, timeout: int = 600):
+def log_usage(what: str, model: str, out: dict, prompt_chars: int) -> None:
+    """one line per Claude call in logs/claude-usage.jsonl, so `lifelog usage` can show where the tokens go"""
+    u = out.get("usage") or {}
+    rec = {"ts": round(time.time()), "what": what, "model": model, "prompt_chars": prompt_chars,
+           "input": u.get("input_tokens", 0), "cache_read": u.get("cache_read_input_tokens", 0),
+           "cache_write": u.get("cache_creation_input_tokens", 0), "output": u.get("output_tokens", 0),
+           "cost_usd": out.get("total_cost_usd")}
+    try:
+        (ROOT / "logs").mkdir(parents=True, exist_ok=True)
+        with open(ROOT / "logs/claude-usage.jsonl", "a") as f:
+            f.write(json.dumps(rec) + "\n")
+    except OSError:
+        pass
+
+
+def usage_report(days: int) -> None:
+    since = time.time() - days * 86400
+    rows = []
+    try:
+        with open(ROOT / "logs/claude-usage.jsonl") as f:
+            rows = [r for r in map(json.loads, f) if r["ts"] >= since]
+    except FileNotFoundError:
+        pass
+    if not rows:
+        print(f"no Claude calls logged in the last {days} day(s)")
+        return
+    by = collections.defaultdict(lambda: collections.Counter())
+    for r in rows:
+        c = by[(r["what"], r["model"])]
+        c["calls"] += 1
+        c["in"] += r["input"] + r["cache_read"] + r["cache_write"]
+        c["out"] += r["output"]
+        c["usd"] += r.get("cost_usd") or 0
+    print(f"Claude calls in the last {days} day(s):")
+    for (what, model), c in sorted(by.items(), key=lambda kv: -kv[1]["in"] - 5 * kv[1]["out"]):
+        print(f"  {what:9} {model:7} {c['calls']:4} calls  {c['in'] / 1000:7.0f}k in  {c['out'] / 1000:6.0f}k out  ${c['usd']:.2f}")
+    t = sum(by.values(), collections.Counter())
+    print(f"  {'total':17} {t['calls']:4} calls  {t['in'] / 1000:7.0f}k in  {t['out'] / 1000:6.0f}k out  ${t['usd']:.2f} (API prices)")
+
+
+def ask_claude(prompt: str, system: str, model: str, schema: dict | None = None, timeout: int = 600, what: str = "other"):
     claude = which("claude")
     if not claude:
         raise RuntimeError("claude CLI not found (install Claude Code)")
@@ -1148,6 +1190,7 @@ def ask_claude(prompt: str, system: str, model: str, schema: dict | None = None,
     if p.returncode != 0:
         raise RuntimeError(f"claude failed ({p.returncode}): {(p.stderr or p.stdout).strip()[-500:]}")
     out = json.loads(p.stdout)
+    log_usage(what, model, out, len(prompt))
     if out.get("is_error"):
         raise RuntimeError(f"claude error: {str(out.get('result'))[:500]}")
     if schema:
@@ -1168,10 +1211,13 @@ def parse_hms(day_start: float, s: str, lo: float) -> float:
     return ts
 
 
-def analyze_window(con: sqlite3.Connection, start: float, end: float, partial: bool) -> int:
+def analyze_window(con: sqlite3.Connection, hour: float, start: float, end: float, partial: bool) -> int:
+    """(Re)build the segments of [start, end) inside the hour that begins at `hour`. Each run only sends Claude what's new
+    since the last run (start > hour), so a busy hour is paid for about once, not once per run."""
     log_text, n = build_log(con, start, end)
     if n == 0:
-        con.execute("INSERT OR REPLACE INTO analyzed_windows VALUES(?,?,?,?)", (start, end, int(partial), time.time()))
+        con.execute("DELETE FROM segments WHERE ts_start>=? AND ts_start<?", (start, end))
+        con.execute("INSERT OR REPLACE INTO analyzed_windows VALUES(?,?,?,?)", (hour, end, int(partial), time.time()))
         con.commit()
         return 0
     prev = con.execute("SELECT * FROM segments WHERE ts_end<=? ORDER BY ts_start DESC LIMIT 4", (start + 1,)).fetchall()
@@ -1183,10 +1229,12 @@ def analyze_window(con: sqlite3.Connection, start: float, end: float, partial: b
         + f"Window: {hms(start)} to {hms(end)} on {dt.datetime.fromtimestamp(start):%A %Y-%m-%d}.\n\n"
         + "RAW LOG:\n" + log_text
     )
-    res = ask_claude(prompt, SYSTEM_PROMPT, CFG["analysisModel"], segment_schema())
+    res = ask_claude(prompt, SYSTEM_PROMPT, CFG["analysisModel"], segment_schema(), what="timeline")
     day_start = dt.datetime.fromtimestamp(start).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     first_ts = con.execute("SELECT MIN(ts) FROM samples WHERE ts>=? AND ts<?", (start, end)).fetchone()[0] or start
     con.execute("DELETE FROM segments WHERE ts_start>=? AND ts_start<?", (start, end))
+    before = con.execute("SELECT * FROM segments WHERE ts_end>=? AND ts_end<=? ORDER BY ts_end DESC LIMIT 1",
+                         (start - 1, start + 1)).fetchone() if start > hour else None
     count = 0
     for s in res.get("segments", []):
         try:
@@ -1197,10 +1245,14 @@ def analyze_window(con: sqlite3.Connection, start: float, end: float, partial: b
         if b <= a:
             continue
         cat = s.get("category") if s.get("category") in CATEGORIES else "other"
-        con.execute("INSERT INTO segments(ts_start,ts_end,category,activity,detail,app) VALUES(?,?,?,?,?,?)",
-                    (a, b, cat, s.get("activity", ""), s.get("detail", ""), s.get("app", "")))
+        if count == 0 and before and before["category"] == cat and before["app"] == s.get("app", "") and a - before["ts_end"] < 5:
+            # the same activity carried on across the cut between two runs: extend it instead of splitting it in two
+            con.execute("UPDATE segments SET ts_end=? WHERE id=?", (b, before["id"]))
+        else:
+            con.execute("INSERT INTO segments(ts_start,ts_end,category,activity,detail,app) VALUES(?,?,?,?,?,?)",
+                        (a, b, cat, s.get("activity", ""), s.get("detail", ""), s.get("app", "")))
         count += 1
-    con.execute("INSERT OR REPLACE INTO analyzed_windows VALUES(?,?,?,?)", (start, end, int(partial), time.time()))
+    con.execute("INSERT OR REPLACE INTO analyzed_windows VALUES(?,?,?,?)", (hour, end, int(partial), time.time()))
     con.commit()
     _ = first_ts
     return count
@@ -1216,9 +1268,20 @@ def analyze(con: sqlite3.Connection, day: str, force: bool = False, include_part
         partial = b > now - 120
         if partial and not include_partial:
             continue
-        row = con.execute("SELECT partial FROM analyzed_windows WHERE ts_start=?", (a,)).fetchone()
+        row = con.execute("SELECT partial, ts_end FROM analyzed_windows WHERE ts_start=?", (a,)).fetchone()
         if row and not row["partial"] and not force:
             continue
+        # resume where the last run stopped, re-reading only the activity that was still going on at that point
+        # (at most 10 min of it) so it isn't cut in two
+        resume = a
+        if row and not force and a < row["ts_end"] < b:
+            resume = row["ts_end"]
+            last = con.execute("SELECT ts_start FROM segments WHERE ts_start>=? AND ts_end>=? AND ts_end<=? ORDER BY ts_start DESC LIMIT 1",
+                               (a, resume - 1, resume + 1)).fetchone()
+            if last and last["ts_start"] >= resume - 600:
+                resume = last["ts_start"]
+            if partial and now - row["ts_end"] < 600:
+                continue  # under 10 min of new data: wait for the next run
         has = con.execute("SELECT COUNT(*) FROM samples WHERE ts>=? AND ts<?", (a, b)).fetchone()[0]
         if not has:
             if not partial:
@@ -1233,8 +1296,8 @@ def analyze(con: sqlite3.Connection, day: str, force: bool = False, include_part
             continue
         t0 = time.time()
         try:
-            n = analyze_window(con, a, min(b, now), partial)
-            print(f"  analyzed {hms(a)}–{hms(min(b, now))}: {n} segments ({time.time() - t0:.0f}s){' [partial]' if partial else ''}")
+            n = analyze_window(con, a, resume, min(b, now), partial)
+            print(f"  analyzed {hms(resume)}–{hms(min(b, now))}: {n} segments ({time.time() - t0:.0f}s){' [partial]' if partial else ''}")
         except Exception as e:  # keep going with other hours
             print(f"  analyze {hms(a)} failed: {e}", file=sys.stderr)
     try:
@@ -1402,7 +1465,7 @@ def label_absences(con, day: str) -> list[tuple[str, float, float, str]]:
                   + ("Their recent sleep: " + "; ".join(f"{dt.datetime.fromtimestamp(h['ts_start']):%a %H:%M}–{dt.datetime.fromtimestamp(h['ts_end']):%H:%M} ({h['activity']})" for h in hist)
                      if hist else "No sleep history yet.") + "\n\n"
                   + "\n\n".join(describe_absence(con, i, ab, last_data) for i, ab in enumerate(todo)))
-        res = ask_claude(prompt, ABSENCE_PROMPT, CFG["analysisModel"], absence_schema())
+        res = ask_claude(prompt, ABSENCE_PROMPT, CFG["analysisModel"], absence_schema(), what="absences")
         for r in res.get("absences", []):
             try:
                 ab = todo[int(r["id"])]
@@ -1441,6 +1504,17 @@ SUMMARY_PROMPT = ("You write a brutally honest, specific daily time report for t
           "you may mention when they woke up / went to bed. 'away' during the day = genuinely away from the laptop (errands, food, phone).")
 
 
+def summary_due(con: sqlite3.Connection, day: str) -> bool:
+    """rewrite a day's summary only every few hours while the day runs, and once more after it ends"""
+    row = con.execute("SELECT created FROM daily_summaries WHERE day=?", (day,)).fetchone()
+    if not row:
+        return True
+    _, de = day_bounds(day)
+    if time.time() >= de:
+        return row["created"] < de + 1800  # the last one was written before the day (and its last hour) was done
+    return time.time() - row["created"] >= CFG["summaryEveryHours"] * 3600
+
+
 def summarize(con: sqlite3.Connection, day: str) -> str | None:
     ds, de = day_bounds(day)
     segs = con.execute("SELECT * FROM segments WHERE ts_start>=? AND ts_start<? ORDER BY ts_start", (ds, de)).fetchall()
@@ -1469,7 +1543,7 @@ def summarize(con: sqlite3.Connection, day: str) -> str | None:
         + "Timeline (awake):\n" + "\n".join(lines) + threads_txt
     )
     system = SUMMARY_PROMPT
-    text = ask_claude(prompt, system, CFG["summaryModel"])
+    text = ask_claude(prompt, system, CFG["summaryModel"], what="summary")
     con.execute("INSERT OR REPLACE INTO daily_summaries VALUES(?,?,?)", (day, text, time.time()))
     con.commit()
     return text
@@ -2201,7 +2275,7 @@ def process(con: sqlite3.Connection, day: str | None) -> None:
         print(f"analyzing {d}…")
         analyze(con, d)
         try:
-            if summarize(con, d):
+            if summary_due(con, d) and summarize(con, d):
                 print(f"  summary written")
         except Exception as e:
             print(f"  summary failed: {e}", file=sys.stderr)
@@ -2219,6 +2293,7 @@ def main() -> None:
     p = sub.add_parser("transcribe"); p.add_argument("--limit", type=int)
     p = sub.add_parser("analyze"); p.add_argument("--day", default=None); p.add_argument("--force", action="store_true")
     p = sub.add_parser("summarize"); p.add_argument("--day", default=None)
+    p = sub.add_parser("usage"); p.add_argument("--days", type=int, default=1)
     p = sub.add_parser("report"); p.add_argument("--day", default=None); p.add_argument("--open", action="store_true")
     p = sub.add_parser("search"); p.add_argument("query"); p.add_argument("--limit", type=int, default=40)
     p = sub.add_parser("dump"); p.add_argument("--day", default=None); p.add_argument("--from", dest="frm", required=True); p.add_argument("--to", required=True)
@@ -2247,6 +2322,8 @@ def main() -> None:
         analyze(con, day, force=a.force)
     elif a.cmd == "summarize":
         print(summarize(con, day) or "no segments yet — run analyze first")
+    elif a.cmd == "usage":
+        usage_report(a.days)
     elif a.cmd == "report":
         out = report(con, day)
         print(out)
